@@ -1,0 +1,75 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'src/**'
+      - 'pom.xml'
+      - '.github/workflows/**'
+  pull_request:
+    paths:
+      - 'src/**'
+      - 'pom.xml'
+      - '.github/workflows/**'
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build & Test (${{ matrix.os }}, JDK ${{ matrix.java }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        java: ['17', '21']
+        exclude:
+          # Windows 17 omitted: 17 is the project baseline, covered on Ubuntu.
+          - os: windows-latest
+            java: '17'
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0 # needed for SonarCloud blame data
+
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: ${{ matrix.java }}
+          cache: maven
+
+      - name: Build & test (Surefire + JaCoCo)
+        run: mvn -B -ntp verify
+
+      - name: Upload Surefire reports
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: surefire-${{ matrix.os }}-jdk${{ matrix.java }}
+          path: target/surefire-reports/
+          if-no-files-found: warn
+
+      - name: Upload JaCoCo report
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: jacoco-${{ matrix.os }}-jdk${{ matrix.java }}
+          path: target/site/jacoco/
+          if-no-files-found: warn
+
+      - name: SonarCloud analysis
+        if: github.event_name == 'push' && matrix.os == 'ubuntu-latest' && matrix.java == '21'
+        env:
+          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: >
+          mvn -B -ntp org.sonarsource.scanner.maven:sonar-maven-plugin:5.9.0.7382:sonar
+          -Dsonar.host.url=https://sonarcloud.io
+          -Dsonar.organization=LukasKarer
+          -Dsonar.projectKey=LukasKarer_ci-cd-uebung-Karer
