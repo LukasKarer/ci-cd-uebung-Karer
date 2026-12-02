@@ -1,0 +1,20 @@
+# Version control & CI
+.git/
+.gitignore
+.github/
+
+# Build output
+target/
+
+# Documentation & local artifacts
+*.md
+*.pdf
+*.tar
+*.zip
+
+# IDE & OS files
+.idea/
+.vscode/
+*.iml
+.DS_Store
+Thumbs.db
