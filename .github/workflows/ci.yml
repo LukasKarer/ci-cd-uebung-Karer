@@ -72,16 +72,23 @@ jobs:
         env:
           SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: >
-          mvn -B -ntp org.sonarsource.scanner.maven:sonar-maven-plugin:5.9.0.7382:sonar
-          -Dsonar.host.url=https://sonarcloud.io
-          -Dsonar.organization=LukasKarer
-          -Dsonar.projectKey=LukasKarer_ci-cd-uebung-Karer
+        run: |
+          if [ -z "$SONAR_TOKEN" ]; then
+            echo "::notice::SONAR_TOKEN secret is not configured; skipping SonarCloud analysis."
+            exit 0
+          fi
+          mvn -B -ntp org.sonarsource.scanner.maven:sonar-maven-plugin:5.9.0.7382:sonar \
+            -Dsonar.host.url=https://sonarcloud.io \
+            -Dsonar.organization=LukasKarer \
+            -Dsonar.projectKey=LukasKarer_ci-cd-uebung-Karer
 
   docker:
     name: Build Docker Image & Export Artifact
     needs: [build]
     runs-on: ubuntu-latest
+    outputs:
+      short_sha: ${{ steps.vars.outputs.short_sha }}
+      image_ref: ${{ steps.vars.outputs.image_ref }}
     env:
       IMAGE_NAME: lukaskarer/ci-cd-uebung
     steps:
@@ -90,7 +97,10 @@ jobs:
 
       - name: Compute short SHA
         id: vars
-        run: echo "short_sha=${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
+        run: |
+          SHORT_SHA="${GITHUB_SHA::7}"
+          echo "short_sha=${SHORT_SHA}" >> "$GITHUB_OUTPUT"
+          echo "image_ref=${IMAGE_NAME}:${SHORT_SHA}" >> "$GITHUB_OUTPUT"
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v4
@@ -121,3 +131,136 @@ jobs:
           name: docker-image-${{ steps.vars.outputs.short_sha }}
           path: image-${{ steps.vars.outputs.short_sha }}.tar
           retention-days: 7
+
+  security:
+    name: Security Scan (Trivy & Grype)
+    needs: [docker]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download Docker image artifact
+        uses: actions/download-artifact@v8
+        with:
+          name: docker-image-${{ needs.docker.outputs.short_sha }}
+
+      - name: Load Docker image from .tar archive
+        run: |
+          docker load -i "image-${{ needs.docker.outputs.short_sha }}.tar"
+          docker images "${{ needs.docker.outputs.image_ref }}"
+
+      - name: Trivy image scan (JSON report)
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          image-ref: ${{ needs.docker.outputs.image_ref }}
+          format: json
+          output: trivy-image-report.json
+          exit-code: '0'
+
+      - name: Upload Trivy JSON report
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: trivy-image-report-${{ needs.docker.outputs.short_sha }}
+          path: trivy-image-report.json
+          retention-days: 7
+
+      - name: Trivy quality gate (CRITICAL, fixed only)
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          image-ref: ${{ needs.docker.outputs.image_ref }}
+          format: table
+          severity: CRITICAL
+          ignore-unfixed: true
+          exit-code: '1'
+          skip-setup-trivy: true
+          cache: false
+
+      - name: Grype image scan (JSON report)
+        if: always()
+        uses: anchore/scan-action@v7.4.3
+        with:
+          image: ${{ needs.docker.outputs.image_ref }}
+          output-format: json
+          output-file: grype-image-report.json
+          severity-cutoff: critical
+          only-fixed: false
+          fail-build: true
+
+      - name: Upload Grype JSON report
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: grype-image-report-${{ needs.docker.outputs.short_sha }}
+          path: grype-image-report.json
+          retention-days: 7
+
+      - name: Summarize Trivy & Grype reports
+        if: always()
+        run: |
+          python3 - <<'EOF'
+          import json, os, subprocess
+          from collections import Counter
+
+          summary_lines = ["## Security Scan Summary (Trivy vs. Grype)", ""]
+
+          trivy_ver = subprocess.run(["trivy", "--version"], capture_output=True, text=True).stdout.strip()
+          summary_lines.append("### Scanner Versions")
+          summary_lines.append("```text")
+          summary_lines.append(trivy_ver)
+
+          trivy_counts = Counter()
+          trivy_hc = []
+          if os.path.exists("trivy-image-report.json"):
+              with open("trivy-image-report.json") as f:
+                  tdata = json.load(f)
+              for res in tdata.get("Results") or []:
+                  for v in res.get("Vulnerabilities") or []:
+                      sev = v.get("Severity", "UNKNOWN").upper()
+                      trivy_counts[sev] += 1
+                      if sev in ("HIGH", "CRITICAL"):
+                          trivy_hc.append((v.get("VulnerabilityID"), sev, v.get("PkgName"), v.get("InstalledVersion"), v.get("FixedVersion", "")))
+
+          grype_counts = Counter()
+          grype_hc = []
+          grype_info = ""
+          if os.path.exists("grype-image-report.json"):
+              with open("grype-image-report.json") as f:
+                  gdata = json.load(f)
+              desc = gdata.get("descriptor") or {}
+              db = desc.get("db") or {}
+              db_built = (db.get("status") or {}).get("built") or db.get("built", "unknown")
+              grype_info = f"Grype: {desc.get('version', 'unknown')} (DB built: {db_built})"
+              for m in gdata.get("matches") or []:
+                  v = m.get("vulnerability") or {}
+                  a = m.get("artifact") or {}
+                  sev = v.get("severity", "Unknown").upper()
+                  grype_counts[sev] += 1
+                  if sev in ("HIGH", "CRITICAL"):
+                      fix = ",".join((v.get("fix") or {}).get("versions") or [])
+                      grype_hc.append((v.get("id"), sev, a.get("name"), a.get("version"), fix))
+
+          summary_lines.append(grype_info)
+          summary_lines.append("```")
+          summary_lines.append("")
+          summary_lines.append("| Severity | Trivy | Grype |")
+          summary_lines.append("|---|---:|---:|")
+          for sev in ["CRITICAL", "HIGH", "MEDIUM", "LOW", "NEGLIGIBLE", "UNKNOWN"]:
+              summary_lines.append(f"| {sev} | {trivy_counts.get(sev, 0)} | {grype_counts.get(sev, 0)} |")
+          summary_lines.append(f"| **Total** | **{sum(trivy_counts.values())}** | **{sum(grype_counts.values())}** |")
+
+          if trivy_hc or grype_hc:
+              summary_lines.append("")
+              summary_lines.append("### HIGH / CRITICAL Findings")
+              summary_lines.append("| Scanner | ID | Severity | Package | Installed | Fixed |")
+              summary_lines.append("|---|---|---|---|---|---|")
+              for row in sorted(set(trivy_hc)):
+                  summary_lines.append(f"| Trivy | `{row[0]}` | {row[1]} | `{row[2]}` | `{row[3]}` | `{row[4]}` |")
+              for row in sorted(set(grype_hc)):
+                  summary_lines.append(f"| Grype | `{row[0]}` | {row[1]} | `{row[2]}` | `{row[3]}` | `{row[4]}` |")
+
+          out = "\n".join(summary_lines)
+          print(out)
+          step_summary = os.environ.get("GITHUB_STEP_SUMMARY")
+          if step_summary:
+              with open(step_summary, "a") as f:
+                  f.write(out + "\n")
+          EOF
