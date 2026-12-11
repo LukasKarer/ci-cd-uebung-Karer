@@ -8,9 +8,9 @@ WORKDIR /app
 COPY pom.xml .
 RUN mvn -B -ntp dependency:go-offline
 
-# Copy sources, run unit tests, and package the JAR
+# Copy sources, run unit tests, and package the JAR + runtime dependencies
 COPY src ./src
-RUN mvn -B -ntp package
+RUN mvn -B -ntp package dependency:copy-dependencies -DincludeScope=runtime
 
 # --- Runtime stage ---
 FROM eclipse-temurin:17-jre AS runtime
@@ -20,7 +20,8 @@ WORKDIR /app
 RUN groupadd --system app && useradd --system --gid app --no-create-home app
 
 COPY --from=build --chown=app:app /app/target/ci-cd-uebung-*.jar /app/app.jar
+COPY --from=build --chown=app:app /app/target/dependency/ /app/lib/
 
 USER app
 
-ENTRYPOINT ["java", "-cp", "/app/app.jar", "com.example.cicd.App"]
+ENTRYPOINT ["java", "-cp", "/app/app.jar:/app/lib/*", "com.example.cicd.App"]

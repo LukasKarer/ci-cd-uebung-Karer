@@ -182,7 +182,7 @@ jobs:
           output-format: json
           output-file: grype-image-report.json
           severity-cutoff: critical
-          only-fixed: false
+          only-fixed: true
           fail-build: true
 
       - name: Upload Grype JSON report
