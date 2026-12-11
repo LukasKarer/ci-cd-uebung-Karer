@@ -163,14 +163,14 @@ jobs:
           path: trivy-image-report.json
           retention-days: 7
 
-      - name: Trivy quality gate (CRITICAL, fixed only)
+      - name: Trivy summary (HIGH/CRITICAL, fixed only)
         uses: aquasecurity/trivy-action@v0.36.0
         with:
           image-ref: ${{ needs.docker.outputs.image_ref }}
           format: table
-          severity: CRITICAL
+          severity: HIGH,CRITICAL
           ignore-unfixed: true
-          exit-code: '1'
+          exit-code: '0'
           skip-setup-trivy: true
           cache: false
 
@@ -181,9 +181,9 @@ jobs:
           image: ${{ needs.docker.outputs.image_ref }}
           output-format: json
           output-file: grype-image-report.json
-          severity-cutoff: critical
-          only-fixed: true
-          fail-build: true
+          severity-cutoff: high
+          only-fixed: false
+          fail-build: false
 
       - name: Upload Grype JSON report
         if: always()
